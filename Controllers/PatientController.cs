@@ -21,6 +21,12 @@ namespace medicalapp.Controllers
             _userManager = userManager;
         }
 
+        // GET: Patient (Redirect to Dashboard)
+        public IActionResult Index()
+        {
+            return RedirectToAction("Dashboard");
+        }
+
         // GET: Patient Dashboard
         public async Task<IActionResult> Dashboard()
         {
@@ -63,10 +69,13 @@ namespace medicalapp.Controllers
         }
 
         // GET: Book Appointment
-        public async Task<IActionResult> BookAppointment()
+        public async Task<IActionResult> BookAppointment(int? doctorId, string? packageName, decimal? packagePrice)
         {
             var viewModel = new BookAppointmentViewModel
             {
+                DoctorId = doctorId ?? 0,
+                PackageName = packageName,
+                PackagePrice = packagePrice,
                 Doctors = await _context.Doctors
                     .Include(d => d.User)
                     .Where(d => d.IsVerified)
@@ -77,6 +86,57 @@ namespace medicalapp.Controllers
                     })
                     .ToListAsync()
             };
+
+            if (packagePrice.HasValue)
+            {
+                viewModel.ConsultationFee = packagePrice.Value;
+                viewModel.TaxAmount = packagePrice.Value * 0.06m;
+                viewModel.TotalAmount = packagePrice.Value * 1.06m;
+                viewModel.ReasonForVisit = $"Health Screening: {packageName}";
+
+                if (viewModel.DoctorId == 0)
+                {
+                    // Specialty routing logic based on package contents
+                    string targetSpecialty = "General"; // Default to General Medicine/Practitioner
+                    if (packageName != null && packageName.Contains("Heart", StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetSpecialty = "Cardi"; // Cardiologist/Cardiology
+                    }
+
+                    var suitableDoctor = await _context.Doctors
+                        .Include(d => d.User)
+                        .FirstOrDefaultAsync(d => d.IsVerified && 
+                                                  (d.Specialization.Contains(targetSpecialty) || 
+                                                   d.Department.Contains(targetSpecialty)));
+
+                    if (suitableDoctor == null)
+                    {
+                        suitableDoctor = await _context.Doctors.FirstOrDefaultAsync(d => d.IsVerified);
+                    }
+
+                    if (suitableDoctor != null)
+                    {
+                        viewModel.DoctorId = suitableDoctor.Id;
+                    }
+                }
+            }
+
+            // Extract working days for the assigned doctor to restrict/show schedules on view
+            if (viewModel.DoctorId != 0)
+            {
+                var schedules = await _context.Schedules
+                    .Where(s => s.DoctorId == viewModel.DoctorId && s.IsAvailable)
+                    .Select(s => s.DayOfWeek)
+                    .Distinct()
+                    .ToListAsync();
+
+                foreach (var day in schedules)
+                {
+                    viewModel.AvailableDaysOfWeek.Add((int)day);
+                    viewModel.AvailableDayNames.Add(day.ToString());
+                }
+            }
+
             return View(viewModel);
         }
 
@@ -148,6 +208,53 @@ namespace medicalapp.Controllers
                 var startTime = model.AppointmentDate.TimeOfDay;
                 var endTime = startTime.Add(TimeSpan.FromMinutes(30));
 
+                var dayOfWeek = model.AppointmentDate.DayOfWeek;
+                var schedule = await _context.Schedules
+                    .FirstOrDefaultAsync(s => s.DoctorId == model.DoctorId && 
+                                              s.DayOfWeek == dayOfWeek && 
+                                              s.IsAvailable &&
+                                              s.StartTime <= startTime && 
+                                              endTime <= s.EndTime);
+
+                if (schedule == null)
+                {
+                    ModelState.AddModelError("AppointmentDate", "The selected time is outside of the doctor's scheduled hours.");
+                    model.Doctors = await _context.Doctors
+                        .Include(d => d.User)
+                        .Where(d => d.IsVerified)
+                        .Select(d => new SelectListItem
+                        {
+                            Value = d.Id.ToString(),
+                            Text = $"Dr. {d.User.FirstName} {d.User.LastName} - {d.Specialization}"
+                        })
+                        .ToListAsync();
+                    return View(model);
+                }
+
+                var isOverlapping = await _context.Appointments
+                    .AnyAsync(a => a.DoctorId == model.DoctorId && 
+                                   a.AppointmentDate.Date == model.AppointmentDate.Date && 
+                                   a.StartTime == startTime && 
+                                   a.Status != "Cancelled");
+
+                if (isOverlapping)
+                {
+                    ModelState.AddModelError("AppointmentDate", "This time slot has already been booked. Please choose another time.");
+                    model.Doctors = await _context.Doctors
+                        .Include(d => d.User)
+                        .Where(d => d.IsVerified)
+                        .Select(d => new SelectListItem
+                        {
+                            Value = d.Id.ToString(),
+                            Text = $"Dr. {d.User.FirstName} {d.User.LastName} - {d.Specialization}"
+                        })
+                        .ToListAsync();
+                    return View(model);
+                }
+
+                var fee = model.PackagePrice.HasValue ? model.PackagePrice.Value : doctor.ConsultationFee;
+                var reason = model.PackagePrice.HasValue ? $"Health Screening: {model.PackageName}" : (model.ReasonForVisit ?? string.Empty);
+
                 var appointment = new Appointment
                 {
                     PatientId = patient.Id,
@@ -155,14 +262,14 @@ namespace medicalapp.Controllers
                     AppointmentDate = model.AppointmentDate,
                     StartTime = startTime,
                     EndTime = endTime,
-                    Status = "Pending",
+                    Status = model.PackagePrice.HasValue ? "Confirmed" : "Pending",
                     Type = "In-Person",
-                    ReasonForVisit = model.ReasonForVisit ?? string.Empty,
+                    ReasonForVisit = reason,
                     Symptoms = model.Symptoms ?? string.Empty,
                     DoctorNotes = string.Empty,
-                    ConsultationFee = doctor.ConsultationFee,
-                    TaxAmount = doctor.ConsultationFee * 0.06m,
-                    TotalAmount = doctor.ConsultationFee * 1.06m,
+                    ConsultationFee = fee,
+                    TaxAmount = fee * 0.06m,
+                    TotalAmount = fee * 1.06m,
                     IsPaid = false,
                     PaymentMethod = string.Empty,
                     PaymentReference = string.Empty,
@@ -176,7 +283,14 @@ namespace medicalapp.Controllers
                 await _context.SaveChangesAsync();
                 Console.WriteLine("Appointment saved successfully!");
 
-                TempData["Success"] = "Appointment booked successfully! Please wait for doctor confirmation.";
+                if (model.PackagePrice.HasValue)
+                {
+                    TempData["Success"] = "Health screening package booked successfully! Your appointment is confirmed.";
+                }
+                else
+                {
+                    TempData["Success"] = "Appointment booked successfully! Please wait for doctor confirmation.";
+                }
                 return RedirectToAction("Dashboard");
             }
             catch (Exception ex)
@@ -189,7 +303,7 @@ namespace medicalapp.Controllers
         }
 
         // GET: My Appointments
-        public async Task<IActionResult> Appointments()
+        public async Task<IActionResult> Appointments(string status = "all")
         {
             var user = await _userManager.GetUserAsync(User);
             var patient = await _context.Patients
@@ -203,7 +317,18 @@ namespace medicalapp.Controllers
                 return RedirectToAction("Index", "Home");
             }
 
-            return View(patient.Appointments ?? new List<Appointment>());
+            ViewBag.CurrentStatus = status;
+
+            var appointments = patient.Appointments ?? new List<Appointment>();
+
+            if (!string.IsNullOrEmpty(status) && status != "all")
+            {
+                appointments = appointments
+                    .Where(a => a.Status.Equals(status, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
+
+            return View(appointments.OrderByDescending(a => a.AppointmentDate).ToList());
         }
 
         // GET: Request Medical Report
@@ -301,6 +426,151 @@ namespace medicalapp.Controllers
 
             TempData["Success"] = "Your medical report request has been submitted to your selected doctor.";
             return RedirectToAction("Dashboard");
+        }
+
+        // POST: Cancel Appointment
+        [HttpPost]
+        [ValidateAntiForgeryToken]
+        public async Task<IActionResult> CancelAppointment(int id)
+        {
+            var user = await _userManager.GetUserAsync(User);
+            var patient = await _context.Patients.FirstOrDefaultAsync(p => p.UserId == user.Id);
+            if (patient == null)
+            {
+                return RedirectToAction("Index", "Home");
+            }
+
+            var appointment = await _context.Appointments
+                .FirstOrDefaultAsync(a => a.Id == id && a.PatientId == patient.Id);
+
+            if (appointment == null)
+            {
+                TempData["Error"] = "Appointment not found.";
+                return RedirectToAction("Dashboard");
+            }
+
+            if (appointment.Status == "Completed" || appointment.Status == "Cancelled")
+            {
+                TempData["Error"] = "This appointment cannot be cancelled.";
+                return RedirectToAction("Dashboard");
+            }
+
+            appointment.Status = "Cancelled";
+            appointment.UpdatedBy = user.Id;
+
+            await _context.SaveChangesAsync();
+
+            TempData["Success"] = "Appointment cancelled successfully.";
+            return RedirectToAction("Dashboard");
+        }
+
+        [HttpGet]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetDoctorFee(int doctorId)
+        {
+            var doctor = await _context.Doctors.FindAsync(doctorId);
+            if (doctor == null)
+            {
+                return NotFound();
+            }
+            return Json(new { fee = doctor.ConsultationFee });
+        }
+
+        [HttpGet]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetAvailableSlots(int doctorId, string date)
+        {
+            if (doctorId <= 0 || string.IsNullOrEmpty(date))
+            {
+                return BadRequest("Invalid doctor or date.");
+            }
+
+            if (!DateTime.TryParse(date, out DateTime parsedDate))
+            {
+                return BadRequest("Invalid date format.");
+            }
+
+            var dayOfWeek = parsedDate.DayOfWeek;
+
+            var schedules = await _context.Schedules
+                .Where(s => s.DoctorId == doctorId && s.DayOfWeek == dayOfWeek && s.IsAvailable)
+                .ToListAsync();
+
+            var availableSlots = new List<string>();
+
+            if (!schedules.Any())
+            {
+                return Json(availableSlots);
+            }
+
+            var existingAppointments = await _context.Appointments
+                .Where(a => a.DoctorId == doctorId && 
+                            a.AppointmentDate.Date == parsedDate.Date && 
+                            a.Status != "Cancelled")
+                .Select(a => a.StartTime)
+                .ToListAsync();
+
+            foreach (var schedule in schedules)
+            {
+                var current = schedule.StartTime;
+                while (current < schedule.EndTime)
+                {
+                    if (!existingAppointments.Contains(current))
+                    {
+                        availableSlots.Add(current.ToString(@"hh\:mm"));
+                    }
+                    current = current.Add(TimeSpan.FromMinutes(schedule.SlotDuration));
+                }
+            }
+
+            var result = availableSlots.Distinct().OrderBy(s => s).ToList();
+            return Json(result);
+        }
+
+        // GET: Patient/AppointmentDetails/5
+        [HttpGet]
+        public async Task<IActionResult> AppointmentDetails(int id)
+        {
+            var user = await _userManager.GetUserAsync(User);
+            var patient = await _context.Patients.FirstOrDefaultAsync(p => p.UserId == user.Id);
+            if (patient == null)
+            {
+                return RedirectToAction("Index", "Home");
+            }
+
+            var appointment = await _context.Appointments
+                .Include(a => a.Doctor)
+                    .ThenInclude(d => d.User)
+                .FirstOrDefaultAsync(a => a.Id == id && a.PatientId == patient.Id);
+
+            if (appointment == null)
+            {
+                return NotFound();
+            }
+
+            return View(appointment);
+        }
+
+        [HttpGet]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetDoctorSchedule(int doctorId)
+        {
+            var doctor = await _context.Doctors.FindAsync(doctorId);
+            if (doctor == null)
+            {
+                return NotFound();
+            }
+
+            var schedules = await _context.Schedules
+                .Where(s => s.DoctorId == doctorId && s.IsAvailable)
+                .Select(s => s.DayOfWeek.ToString())
+                .Distinct()
+                .ToListAsync();
+
+            return Json(new { 
+                fee = doctor.ConsultationFee, 
+                availableDays = schedules 
+            });
         }
     }
 }

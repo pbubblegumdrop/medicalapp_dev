@@ -21,6 +21,12 @@ namespace medicalapp.Controllers
             _userManager = userManager;
         }
 
+        // GET: Receptionist (Redirect to Dashboard)
+        public IActionResult Index()
+        {
+            return RedirectToAction("Dashboard");
+        }
+
         // GET: Receptionist Dashboard
         public async Task<IActionResult> Dashboard()
         {
@@ -36,12 +42,14 @@ namespace medicalapp.Controllers
                 .ToListAsync();
 
             var pendingCount = await _context.Appointments
-                .CountAsync(a => a.Status == "Pending");
+                .CountAsync(a => a.Status == "Pending" || (a.Status == "Confirmed" && a.AppointmentDate.Date == today));
 
             var todayCount = todayAppointments.Count;
+            var totalPatients = await _context.Patients.CountAsync();
 
             ViewBag.TodayCount = todayCount;
             ViewBag.PendingCount = pendingCount;
+            ViewBag.TotalPatients = totalPatients;
 
             return View(todayAppointments);
         }
@@ -110,6 +118,66 @@ namespace medicalapp.Controllers
             var startTime = model.AppointmentDate.TimeOfDay;
             var endTime = startTime.Add(TimeSpan.FromMinutes(30));
 
+            var dayOfWeek = model.AppointmentDate.DayOfWeek;
+            var schedule = await _context.Schedules
+                .FirstOrDefaultAsync(s => s.DoctorId == model.DoctorId && 
+                                          s.DayOfWeek == dayOfWeek && 
+                                          s.IsAvailable &&
+                                          s.StartTime <= startTime && 
+                                          endTime <= s.EndTime);
+
+            if (schedule == null)
+            {
+                ModelState.AddModelError("AppointmentDate", "The selected time is outside of the doctor's scheduled hours.");
+                model.Patients = await _context.Patients
+                    .Include(p => p.User)
+                    .Select(p => new SelectListItem
+                    {
+                        Value = p.Id.ToString(),
+                        Text = $"{p.User.FirstName} {p.User.LastName} ({p.User.Email})"
+                    })
+                    .ToListAsync();
+                model.Doctors = await _context.Doctors
+                    .Include(d => d.User)
+                    .Where(d => d.IsVerified)
+                    .Select(d => new SelectListItem
+                    {
+                        Value = d.Id.ToString(),
+                        Text = $"Dr. {d.User.FirstName} {d.User.LastName} - {d.Specialization}"
+                    })
+                    .ToListAsync();
+                return View(model);
+            }
+
+            var isOverlapping = await _context.Appointments
+                .AnyAsync(a => a.DoctorId == model.DoctorId && 
+                               a.AppointmentDate.Date == model.AppointmentDate.Date && 
+                               a.StartTime == startTime && 
+                               a.Status != "Cancelled");
+
+            if (isOverlapping)
+            {
+                ModelState.AddModelError("AppointmentDate", "This time slot has already been booked. Please choose another time.");
+                model.Patients = await _context.Patients
+                    .Include(p => p.User)
+                    .Select(p => new SelectListItem
+                    {
+                        Value = p.Id.ToString(),
+                        Text = $"{p.User.FirstName} {p.User.LastName} ({p.User.Email})"
+                    })
+                    .ToListAsync();
+                model.Doctors = await _context.Doctors
+                    .Include(d => d.User)
+                    .Where(d => d.IsVerified)
+                    .Select(d => new SelectListItem
+                    {
+                        Value = d.Id.ToString(),
+                        Text = $"Dr. {d.User.FirstName} {d.User.LastName} - {d.Specialization}"
+                    })
+                    .ToListAsync();
+                return View(model);
+            }
+
             var appointment = new Appointment
             {
                 PatientId = model.PatientId,
@@ -139,7 +207,7 @@ namespace medicalapp.Controllers
         // GET: All Appointments
         public async Task<IActionResult> AllAppointments(string status = "all")
         {
-            var query = _context.Appointments
+            IQueryable<Appointment> query = _context.Appointments
                 .Include(a => a.Patient)
                     .ThenInclude(p => p.User)
                 .Include(a => a.Doctor)
@@ -147,7 +215,7 @@ namespace medicalapp.Controllers
 
             if (status != "all")
             {
-                query = (Microsoft.EntityFrameworkCore.Query.IIncludableQueryable<Appointment, ApplicationUser>)query.Where(a => a.Status.ToLower() == status.ToLower());
+                query = query.Where(a => a.Status.ToLower() == status.ToLower());
             }
 
             var appointments = await query
